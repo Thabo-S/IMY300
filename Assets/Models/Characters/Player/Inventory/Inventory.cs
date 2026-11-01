@@ -66,6 +66,16 @@ public class Inventory : MonoBehaviour
              "equipped and F is pressed - no handItemPrefab involved.")]
     public Light torchLight;
 
+    [Tooltip("OFF (recommended): the torch only works while it's in the equipped " +
+             "hand slot, and F switches it on/off. ON: it switches itself on the " +
+             "moment it's equipped (F can still turn it off).")]
+    public bool autoTurnOnWhenEquipped = false;
+
+    // Used to detect the moment the torch enters / leaves the hand, so
+    // EquipHandItem() (called on pickups, drops, swaps...) doesn't keep
+    // re-forcing the light state.
+    private bool torchWasInHand = false;
+
     [Header("Adrenaline")]
     public int adrenalineHealthIncrease = 20;
     public float adrenalineSpeedMultiplier = 1.5f;
@@ -97,6 +107,10 @@ public class Inventory : MonoBehaviour
     public int trajectoryResolution = 30;
     public float trajectoryTimeStep = 0.1f;
     private bool isAiming = false;
+
+    [Header("Mirror Peek Tool")]
+    [SerializeField] private KeyCode mirrorPeekKey = KeyCode.V;
+    private MirrorPeekTool mirrorPeekTool;
 
     // Internal slot management lists
     private List<Slot> inventorySlots = new List<Slot>();
@@ -144,6 +158,10 @@ public class Inventory : MonoBehaviour
 
 
 
+        // Torch always starts the level switched off
+        if (torchLight != null)
+            torchLight.gameObject.SetActive(false);
+
         // Explicitly enable rotation on startup
         SetPlayerRotationState(true);
 
@@ -158,6 +176,14 @@ public class Inventory : MonoBehaviour
 
         if (notificationText != null)
             notificationText.gameObject.SetActive(false);
+
+        // Attach the view tool to the player only when a camera is available.
+        if (playerCamera != null)
+        {
+            mirrorPeekTool = GetComponent<MirrorPeekTool>();
+            if (mirrorPeekTool == null)
+                mirrorPeekTool = gameObject.AddComponent<MirrorPeekTool>();
+        }
     }
 
     private void Update()
@@ -199,8 +225,26 @@ public class Inventory : MonoBehaviour
 
         if (Input.GetKeyDown(KeyCode.F) && !QteState.IsActive)
             useSelectedItem();
+
+        HandleMirrorPeekInput();
     }
 
+    private void HandleMirrorPeekInput()
+    {
+        if (mirrorPeekTool == null) return;
+
+        Slot equippedSlot = GetEquippedSlot();
+        ItemSO equippedItem = equippedSlot != null && equippedSlot.HasItem()
+            ? equippedSlot.GetItem()
+            : null;
+        bool hasMirrorEquipped = equippedItem != null && equippedItem.itemName == "MirrorPeekTool";
+        bool canPeek = hasMirrorEquipped && !IsOpen && !PauseMenu.isGamePause && !QteState.IsActive;
+
+        if (!canPeek || Input.GetKeyUp(mirrorPeekKey))
+            mirrorPeekTool.EndPeek();
+        else if (Input.GetKeyDown(mirrorPeekKey))
+            mirrorPeekTool.BeginPeek();
+    }
     #region Notifications
 
     public void ShowNotification(string message)
@@ -365,16 +409,11 @@ public class Inventory : MonoBehaviour
         rb.linearVelocity = Vector3.zero;
         rb.AddForce(spawnForward * throwForce, ForceMode.VelocityChange);
 
-        // Guarantee thrown items can always alert guards on landing, even if
-        // the prefab was never set up with ThrownItem attached in the Editor.
-        ThrownItem thrownItem = thrownObj.GetComponent<ThrownItem>();
-        if (thrownItem == null) thrownItem = thrownObj.AddComponent<ThrownItem>();
-        thrownItem.Setup(thrownObj.tag);
+        bool isNoiseMaker = itemSO.itemName == "NoiseMaker" ||
+                            thrownObj.GetComponent<NoiseMakerItem>() != null ||
+                            thrownObj.CompareTag("NoiseMaker");
 
-
-        // Guarantee thrown items can always alert guards on landing, even if
-        // the prefab was never set up with ThrownItem attached in the Editor.
-        if (thrownObj.CompareTag("NoiseMaker"))
+        if (isNoiseMaker)
         {
             NoiseMakerItem noiseMaker = thrownObj.GetComponent<NoiseMakerItem>();
             if (noiseMaker == null) noiseMaker = thrownObj.AddComponent<NoiseMakerItem>();
@@ -382,11 +421,11 @@ public class Inventory : MonoBehaviour
         }
         else
         {
-             thrownItem = thrownObj.GetComponent<ThrownItem>();
+            // Regular thrown items use one localized impact alert.
+            ThrownItem thrownItem = thrownObj.GetComponent<ThrownItem>();
             if (thrownItem == null) thrownItem = thrownObj.AddComponent<ThrownItem>();
             thrownItem.Setup(thrownObj.tag);
         }
-
         // Deduct 1 item from slot stack
         int remaining = equippedSlot.GetAmount() - 1;
         if (remaining > 0)
@@ -589,7 +628,7 @@ public class Inventory : MonoBehaviour
         {
             progressBarController.OnItemCollected(item, amountAdded);
         }
-        if(objectiveTracker != null)
+        if (objectiveTracker != null)
         {
             objectiveTracker.NotifyItemCollected(item);
         }
@@ -823,7 +862,7 @@ public class Inventory : MonoBehaviour
                 Debug.LogWarning("[Inventory] Torch equipped but Torch Light is not assigned in the Inspector.");
             }
         }
-        else if (equippedItem.itemPrefab != null && equippedItem.itemPrefab.CompareTag("Adrenaline"))
+        else if (equippedItem != null && (equippedItem == adrenalineGreenSO || equippedItem == adrenalineBlueSO || (equippedItem.itemPrefab != null && equippedItem.itemPrefab.CompareTag("Adrenaline"))))
         {
             float healthIncrease = adrenalineHealthIncrease;
             float speedMultiplier = adrenalineSpeedMultiplier;
@@ -844,6 +883,10 @@ public class Inventory : MonoBehaviour
                 speedMultiplier = 2f;
                 duration = 10f;
             }
+
+            // Green Adrenaline grants the temporary damage immunity promised by its store description.
+            if (equippedItem == adrenalineGreenSO)
+                player.ApplyTemporaryInvulnerability(duration);
 
             // Apply health
             player.RecoupHealth(Mathf.RoundToInt(healthIncrease));
@@ -867,7 +910,7 @@ public class Inventory : MonoBehaviour
             EquipHandItem();
         }
 
-        //else if (equippedItem.itemPrefab != null && equippedItem.itemPrefab.CompareTag("Adrenaline"))
+        //else if (equippedItem != null && (equippedItem == adrenalineGreenSO || equippedItem == adrenalineBlueSO || (equippedItem.itemPrefab != null && equippedItem.itemPrefab.CompareTag("Adrenaline"))))
         //{
         //    player.RecoupHealth(adrenalineHealthIncrease);
 
@@ -936,12 +979,54 @@ public class Inventory : MonoBehaviour
         CancelThrowAim();
     }
 
+    /// <summary>
+    /// True if the currently equipped hotbar slot holds an item tagged "Torch"
+    /// (checks the world prefab and the hand prefab, so either can carry the tag).
+    /// </summary>
+    private bool EquippedItemIsTorch()
+    {
+        Slot slot = GetEquippedSlot();
+        if (slot == null || !slot.HasItem()) return false;
+
+        ItemSO so = slot.GetItem();
+        if (so == null) return false;
+
+        return (so.itemPrefab != null && so.itemPrefab.CompareTag("Torch"))
+            || (so.handItemPrefab != null && so.handItemPrefab.CompareTag("Torch"));
+    }
+
+    /// <summary>
+    /// Keeps the torch light in sync with the hand. Torch leaves the hand
+    /// (swapped slot, dropped, thrown, moved in the inventory) -> light goes off.
+    /// Torch enters the hand -> light stays off, or turns on if autoTurnOnWhenEquipped.
+    /// </summary>
+    private void SyncTorchWithHand()
+    {
+        bool torchInHand = EquippedItemIsTorch();
+
+        if (torchLight != null)
+        {
+            if (!torchInHand)
+            {
+                torchLight.gameObject.SetActive(false);
+            }
+            else if (!torchWasInHand)
+            {
+                torchLight.gameObject.SetActive(autoTurnOnWhenEquipped);
+            }
+        }
+
+        torchWasInHand = torchInHand;
+    }
+
     public void EquipHandItem()
     {
         if (currentHandItem != null)
         {
             Destroy(currentHandItem);
         }
+
+        SyncTorchWithHand();
 
         Slot equippedSlot = GetEquippedSlot();
         if (equippedSlot == null || !equippedSlot.HasItem() || hand == null) return;
